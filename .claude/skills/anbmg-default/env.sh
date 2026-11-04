@@ -3,10 +3,14 @@
 # (anbmg-c[01-02], Ubuntu 24.04, 2x Intel Arc B-series GPUs). Source it inside a Slurm job:
 #   source ~/shmem-workspace/.claude/skills/anbmg-default/env.sh
 # Env: ONEAPI_VARS (oneAPI env script, default 2026.0),
+#      ONEAPI_FORCE (1: always source ONEAPI_VARS with --force, even if a oneAPI is already loaded;
+#                    used by the anbmg-oneapi-2026.2 skill),
 #      AGAMA_SETUP (GPU runtime setup script sourced after oneAPI; set empty to skip)
 
 ONEAPI_VARS=${ONEAPI_VARS:-/opt/intel/oneapi/2026.0/oneapi-vars.sh}
-if ! command -v icpx >/dev/null || [[ -z ${I_MPI_ROOT:-} ]]; then
+if [[ ${ONEAPI_FORCE:-0} == 1 ]]; then
+    source "$ONEAPI_VARS" --force >/dev/null
+elif ! command -v icpx >/dev/null || [[ -z ${I_MPI_ROOT:-} ]]; then
     source "$ONEAPI_VARS" >/dev/null
 fi
 
