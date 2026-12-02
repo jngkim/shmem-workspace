@@ -45,6 +45,8 @@ source ~/shmem-workspace/.claude/skills/anbmg-default/env.sh
 ```
 
 - It sources `/opt/intel/oneapi/2026.0/oneapi-vars.sh` (override with `ONEAPI_VARS`) if `icpx` or `I_MPI_ROOT` is missing.
+  Set `ONEAPI_FORCE=1` to source `$ONEAPI_VARS --force` unconditionally. For oneAPI 2026.2, use the
+  **anbmg-oneapi-2026.2** skill, which does this and uses its own build tree (`build/ishmem-2026.2`).
 - It then loads the Intel Graphics PPA GPU runtime with
   `source /home/tsantosf/teixeira-setup-scripts/install-intel-graphics-ppa.sh --load`. This must come after
   oneAPI because it prepends its own Level Zero/OpenCL libraries and `ocloc`. Set `AGAMA_SETUP` to another
@@ -128,9 +130,12 @@ A node has 2 GPUs, so tests run with at most 2 PEs. A full unit suite (178 tests
 (see `~/shmem-workspace/bmg.20260325.md` for earlier pass/fail baselines), so `SLURM_TIME=60` is enough.
 
 
-Baseline (2026-10-23, anbmg-c01, B60, oneAPI 2026.0, PPA L0 1.15.39122): 174/178 pass. The known failures are
-`amo_compare_swap-2`, `amo_compare_swap_nbi-2`, `int_amos-2` (Failed) and `int_wait_until_all_device-2` (Timeout).
-When you report results, compare them against this list.
+Baseline (2026-11-04, `main` @ `ad7ac907`, anbmg-c01, B60, oneAPI 2026.0, PPA L0 1.15.39122): 178/183 pass. The known
+failures are `amo_compare_swap-2`, `amo_compare_swap_nbi-2`, `int_amos-2` and `int_amos_host_compare_swap-2` (Failed),
+and `int_wait_until_all_device-2` (Timeout). The compare-and-swap failures are an Intel MPI limitation:
+`MPI_Compare_and_swap` segfaults on the GPU heap. `.github/scripts/test-configs/bmg-mpi.tests` marks them xfail.
+(`int_amos_host_compare_swap` was split out of `int_amos_host` in `77eee513`.) When you report results, compare
+them against this list. (Before this, on 2026-10-23: 174/178 with the same failures minus the split-out test.)
 
 ## 4. PMI runtime (`fork/pmi/runtime` branch)
 
