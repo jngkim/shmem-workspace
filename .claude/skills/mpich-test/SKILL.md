@@ -37,6 +37,10 @@ JOBS=64 bash ~/shmem-workspace/build/build-mpich.sh [extra configure args]
 ```
 
 - Configure: `ch4:ofi`, `--with-ze`, `--enable-ze-native=pvc`, `CC=icx CXX=icpx FC=ifx`.
+- libfabric is oneAPI's (`--with-libfabric=$LIBFABRIC_ROOT`, `/opt/intel/oneapi/libfabric/2.6`);
+  `ldd $MPICH_INSTALL/lib/libmpi.so` shows it. The `--without-ofi --without-ucx` given to
+  `autogen.sh` only skips preparing MPICH's bundled libfabric/UCX submodules. It does not
+  build MPICH without OFI.
 - `autogen.sh` reruns whenever the MPICH commit differs from `repos/mpich/.autogen-head`. After a
   `git pull`, stale generated CVAR tables fail the build with errors like `use of undeclared
   identifier 'MPIR_CVAR_CH4_OFI_GPU_MMAP_CACHE'`. A failed build leaves a half-configured tree:
@@ -72,6 +76,16 @@ JOBS=64 I_SHMEM_SRC=~/shmem-workspace/repos/ishmem-mpi-portable \
 |---|---|
 | 1_helloworld, 2_get, 3_library_apis, 4_pi, 5_pi_reduce, 6_team_split_strided | pass |
 | 7_uid | **refuses by design**: "detected MPI does not appear to be Intel(R) MPI Library". uid init over the MPI runtime uses Intel MPI's MPCP (`I_MPI_MPCP_*`). It's launcher-free (`RANK`, `WORLD_SIZE`, `MASTER_ADDR`, `MASTER_PORT`, one process per rank), so running it under `mpiexec` gives "WORLD_SIZE environment variable not set!" instead |
+
+Unit suite, 2 PEs, scans excluded, GPUs 4,6 (`run_unit.py` with `gpu-bind.sh`-style pinning), on
+`fix/mpi-discovery-mpich` (2026-12-01): **169/179**. The failures are in MPICH, not in ishmem's
+MPI discovery. On the same GPUs with Intel MPI, these tests pass, apart from
+`int_amos_host_compare_swap`:
+- `ibput-{device,host_device_device}`, `signal_wait_until_host`: abort on
+  `mpl_gpu_ze.c:707: close_handle: Assertion 'ret != -1'` (Level Zero IPC handle close);
+- `int_amos_host`, `int_amos_host_compare_swap`: segfault in MPICH's `MPI_Fetch_and_op`;
+- `ibget-{device,host_device_device,on_queue}`, `wait_until-on_queue`, `wait_until_all-on_queue`:
+  abort or 90 s timeout.
 
 Known gaps with MPICH (not fixed in the workspace):
 - `ishmem.pc`/`ishmem-shared.pc` say `Requires: impi`. On tpi-dnp03 that resolves to the
