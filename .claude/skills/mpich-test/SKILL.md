@@ -1,0 +1,81 @@
+---
+name: mpich-test
+description: Build MPICH (ch4:ofi with Level Zero) and Intel SHMEM with MPICH as the MPI runtime (ISHMEMY-499), on PVC (tpi-dnp03), and run the examples or unit tests under MPICH's mpiexec. Covers build-mpich.sh, build-ishmem-mpich.sh, the env (no Intel MPI in the path), the ISHMEMY-499 CMake workaround and how to show the failure without it, GPU pinning with gpu-bind.sh, and what is expected not to work (7_uid, pkg-config). Use when asked to build or test ishmem with MPICH, rebuild MPICH after a pull, or check a fix for MPI discovery. For Intel MPI builds use default-test.
+---
+
+# Intel SHMEM with MPICH (ISHMEMY-499)
+
+| What | Path (defaults, overridable via env) |
+|---|---|
+| MPICH source | `~/shmem-workspace/repos/mpich`, branch `aurora_test` |
+| MPICH build / install | `~/shmem-workspace/build/mpich-pvc` / `~/shmem-workspace/install/mpich` (`MPICH_BUILD`, `MPICH_INSTALL`) |
+| ishmem source | `I_SHMEM_SRC`, default `~/shmem-workspace/repos/ishmem`. That checkout may be on a feature branch, so for `main` use a worktree, e.g. `repos/ishmem-mpi-portable` |
+| ishmem build / install | `~/shmem-workspace/build/ishmem-mpich` / `~/shmem-workspace/install/ishmem-mpich` (`I_SHMEM_BUILD`, `I_SHMEM_INSTALL`) |
+
+## 1. Environment
+
+```bash
+source ~/shmem-workspace/.claude/skills/mpich-test/env.sh
+```
+
+- It sources only the oneAPI `umf`, `tcm`, `compiler` and `dpl` components, then libfabric from
+  `/opt/intel/oneapi/libfabric/latest` (2.6 with oneAPI 2026.2; override with `LIBFABRIC_ENV`), then
+  the Agama 38308 GPU runtime on tpi-dnp03.
+- **Never `setvars.sh`**: it would put Intel MPI ahead of MPICH. `env.sh` also unsets
+  `I_MPI_ROOT`. Without that, ishmem's CMake warns that FindMPI prefers `I_MPI_ROOT` over
+  `MPI_DIR`.
+- MPICH's `bin`/`lib`/`pkgconfig` go first. `ISHMEM_MPI_LIB_NAME` is pinned to
+  `$MPICH_INSTALL/lib/libmpi.so`, because ishmem `dlopen`s the MPI library at run time.
+- It defaults `ZE_FLAT_DEVICE_HIERARCHY=FLAT`.
+- Check: `which mpiexec` must be `$MPICH_INSTALL/bin/mpiexec`. A conda env (e.g. `torch-xpu`)
+  ships its own `mpiexec`, which wins if MPICH isn't installed.
+
+## 2. Build MPICH
+
+```bash
+JOBS=64 bash ~/shmem-workspace/build/build-mpich.sh [extra configure args]
+```
+
+- Configure: `ch4:ofi`, `--with-ze`, `--enable-ze-native=pvc`, `CC=icx CXX=icpx FC=ifx`.
+- `autogen.sh` reruns whenever the MPICH commit differs from `repos/mpich/.autogen-head`. After a
+  `git pull`, stale generated CVAR tables fail the build with errors like `use of undeclared
+  identifier 'MPIR_CVAR_CH4_OFI_GPU_MMAP_CACHE'`. A failed build leaves a half-configured tree:
+  `rm -rf build/mpich-pvc` before retrying.
+- The installed commit is in `$MPICH_INSTALL/.mpich-head`.
+- With `JOBS=64`: about 6 minutes for configure, build and install (2026-12-01), plus a few minutes for autogen when it reruns.
+
+## 3. Build ishmem against MPICH and run the examples
+
+```bash
+JOBS=64 I_SHMEM_SRC=~/shmem-workspace/repos/ishmem-mpi-portable \
+    bash ~/shmem-workspace/build/build-ishmem-mpich.sh [extra -D args]
+```
+
+- Configures `ENABLE_MPI=ON`, OpenSHMEM and IBGDA off, AOT `xe-hpc` (`I_SHMEM_AOT_DEVICE_TYPES`),
+  and `-DCTEST_LAUNCHER=mpi` with `MPIEXEC_EXECUTABLE` set to MPICH's.
+- **ISHMEMY-499 workaround (default on):** `-DMPI_CXX_INCLUDE_DIRS=$MPICH_INSTALL/include`.
+  `find_package(MPI)` runs inside `setup_runtime_backends()` (`cmake/utils.cmake`), so its result
+  variables never reach `src/` and `test/`. Intel MPI only works because its headers are on the
+  compiler's default path. `ISHMEMY499_WORKAROUND=0` shows the failure: `fatal error: 'mpi.h'
+  file not found` in `src/runtime/runtime_mpi.cpp`. Drop the workaround once a fix is on `main`.
+- It checks with `ldd` that no Intel MPI is linked. The MPI library is `dlopen`ed, not linked.
+- It then runs examples 1–7 with `mpiexec -n 2 gpu-bind.sh` (GPUs 4,6; `GPUS=a,b` to change) and
+  writes `$I_SHMEM_BUILD/examples.summary` plus a log per example. `RUN_EXAMPLES=0` skips this.
+- `BUILD_UNIT_TESTS=ON` adds the unit tests (long AOT build). Run them with
+  `ctest --test-dir $I_SHMEM_BUILD/test/unit` (uses `ishmrun`), or replay them with
+  `gpu-bind.sh` when you need GPUs 4,6. `ishmrun` on `main` rejects FLAT indices ≥ 4 (task 0017,
+  I18).
+
+## 4. Expected results (measured 2026-12-01, tpi-dnp03, `main` @ `02356b5f`, MPICH `be5b93a132`)
+
+| Example | Result |
+|---|---|
+| 1_helloworld, 2_get, 3_library_apis, 4_pi, 5_pi_reduce, 6_team_split_strided | pass |
+| 7_uid | **refuses by design**: "detected MPI does not appear to be Intel(R) MPI Library". uid init over the MPI runtime uses Intel MPI's MPCP (`I_MPI_MPCP_*`). It's launcher-free (`RANK`, `WORLD_SIZE`, `MASTER_ADDR`, `MASTER_PORT`, one process per rank), so running it under `mpiexec` gives "WORLD_SIZE environment variable not set!" instead |
+
+Known gaps with MPICH (not fixed in the workspace):
+- `ishmem.pc`/`ishmem-shared.pc` say `Requires: impi`. On tpi-dnp03 that resolves to the
+  system `/usr/local/share/pkgconfig/impi.pc` (Intel MPI 2021.15), so `pkg-config --libs ishmem`
+  adds Intel MPI's `-lmpi -lmpicxx -lmpifort` to an MPICH build. Elsewhere it fails.
+- The examples' `ldd` shows no MPI at all, so a mixed-up MPI only shows at run time:
+  check `ISHMEM_MPI_LIB_NAME`.
