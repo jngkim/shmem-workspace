@@ -71,6 +71,19 @@ else
     if [[ -n ${AGAMA_SETUP:-} ]]; then
         source "$AGAMA_SETUP" >/dev/null
     fi
+
+    if [[ $(hostname -s) == hq-cri* ]]; then
+        # CRI (0x674f): see SKILL.md section 6. libfabric's mlx provider fails MPICH's
+        # fi_getinfo (-61) and the default falls back to sockets; verbs (verbs;ofi_rxm) and shm work.
+        export FI_PROVIDER=${FI_PROVIDER:-verbs}
+        export MPICH_BUILD=${MPICH_BUILD:-$HOME/shmem-workspace/build/mpich-cri}
+        export I_SHMEM_AOT_DEVICE_TYPES=${I_SHMEM_AOT_DEVICE_TYPES:-0x674f}
+        export GPUS=${GPUS:-6,7}
+        # CRI runtime settings from ~/setup-env.sh, minus the Intel MPI ones. UseKmdMigration=1 is
+        # left out: it hangs GPU writes to shared USM on GPUs 5-7.
+        export ZE_ENABLE_PCI_ID_DEVICE_MAPPING=1 NEOReadDebugKeys=1 RenderCompressedBuffersEnabled=0
+        export ISHMEM_ENABLE_DEVICE_ATOMICS=${ISHMEM_ENABLE_DEVICE_ATOMICS:-0}
+    fi
 fi
 
 export MPICH_INSTALL=${MPICH_INSTALL:-$HOME/shmem-workspace/install/mpich}
@@ -88,6 +101,14 @@ export ISHMEM_MPI_LIB_NAME=${ISHMEM_MPI_LIB_NAME:-$MPICH_INSTALL/lib/libmpi.so}
 # One device per tile; GPU indices (ISHMRUN_GPUS, ZE_AFFINITY_MASK) count tiles, not cards.
 export ZE_FLAT_DEVICE_HIERARCHY=${ZE_FLAT_DEVICE_HIERARCHY:-FLAT}
 
-unset _oneapi _c
+# A shell that already ran oneAPI setvars.sh keeps Intel MPI on the include and library paths;
+# that hides ISHMEMY-499 and can mix Intel MPI headers into MPICH. Use a clean env (env -i).
+for _v in PATH LD_LIBRARY_PATH CPATH C_INCLUDE_PATH CPLUS_INCLUDE_PATH; do
+    if printf '%s' "${!_v:-}" | tr ':' '\n' | grep -qE '/mpi/[0-9]|/intel/mpi|impi'; then
+        printf 'mpich-test env.sh: WARNING: %s has Intel MPI entries; run in a clean env, e.g.\n  env -i HOME=$HOME USER=$USER PATH=/usr/local/bin:/usr/bin:/bin bash ...\n' "$_v" >&2
+    fi
+done
+
+unset _oneapi _c _v
 set -- "${_env_args[@]}"
 unset _env_args

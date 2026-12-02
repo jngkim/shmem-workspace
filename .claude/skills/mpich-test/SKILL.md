@@ -1,6 +1,6 @@
 ---
 name: mpich-test
-description: Build MPICH (ch4:ofi with Level Zero) and Intel SHMEM with MPICH as the MPI runtime (ISHMEMY-499), on PVC (tpi-dnp03), and run the examples or unit tests under MPICH's mpiexec. Covers build-mpich.sh, build-ishmem-mpich.sh, the env (no Intel MPI in the path), the ISHMEMY-499 CMake workaround and how to show the failure without it, GPU pinning with gpu-bind.sh, and what is expected not to work (7_uid, pkg-config). Use when asked to build or test ishmem with MPICH, rebuild MPICH after a pull, or check a fix for MPI discovery. For Intel MPI builds use default-test.
+description: Build MPICH (ch4:ofi with Level Zero) and Intel SHMEM with MPICH as the MPI runtime (ISHMEMY-499), on PVC (tpi-dnp03), BMG (anbmg) and CRI (hq-cri-d32-c, IBGDA on), and run the examples, unit or perf tests under MPICH's mpiexec (run-cri.sh on CRI). Covers build-mpich.sh, build-ishmem-mpich.sh, the env (no Intel MPI in the path), the ISHMEMY-499 CMake workaround and how to show the failure without it, GPU pinning with gpu-bind.sh, and what is expected not to work (7_uid, pkg-config). Use when asked to build or test ishmem with MPICH, rebuild MPICH after a pull, or check a fix for MPI discovery. For Intel MPI builds use default-test.
 ---
 
 # Intel SHMEM with MPICH (ISHMEMY-499)
@@ -148,3 +148,60 @@ Results on anbmg-c01 (scripts: `build/mpich_bmg_eval.sh`, `build/mpich_bmg_run.s
     `signal_wait_until_{device,host}`;
   - `MPL_gpu_fast_memcpy failed` / `mmap failed`: `ibput-*`, `ibget-*`;
   - `inscan`/`exscan` `device` and `on_queue`: timeouts.
+
+## 6. CRI (hq-cri-d32-c, 0x674f): differences and results
+
+`env.sh` detects `hq-cri*` hosts (measured 2026-12-02/03 UTC, `fix/mpi-discovery-mpich` @ `7bbf97be`,
+MPICH `be5b93a132`, oneAPI 2026.2 compiler, libfabric 2.6 from `/opt/intel/oneapi/libfabric`):
+- **Clean env required.** Shells on this node usually already ran oneAPI `setvars.sh`: Intel MPI is on
+  `PATH`, `LD_LIBRARY_PATH` and `C_INCLUDE_PATH`/`CPLUS_INCLUDE_PATH`. `env.sh` only unsets
+  `I_MPI_ROOT`, so Intel MPI's `mpi.h` would hide ISHMEMY-499 and leak into the MPICH build. Run the
+  build scripts under `env -i HOME=$HOME USER=$USER PATH=/usr/local/bin:/usr/bin:/bin`; `env.sh`
+  now warns when it finds Intel MPI paths.
+- **libfabric provider:** `env.sh` sets `FI_PROVIDER=verbs` (comes up as `verbs;ofi_rxm`); `shm`
+  gives the same results. `mlx` fails `MPI_Init` even for a plain MPI hello
+  (`fi_getinfo: provider mlx returned -61`; no `MPIR_CVAR_CH4_OFI_ENABLE_*` setting helps), and the
+  abort then hangs until killed. Unset, MPICH falls back to `sockets`.
+- **IBGDA on** (node rule): pass `-DENABLE_IBGDA=ON -DISHMEM_IBGDA_NIC_VENDOR=MLX5`; it overrides the
+  script's `-DENABLE_IBGDA=OFF`. Runs use `ISHMEM_IB_ENABLE_IBGDA=1 ISHMEM_ENABLE_GPU_IPC=0`.
+- Defaults: `MPICH_BUILD=build/mpich-cri`, `I_SHMEM_AOT_DEVICE_TYPES=0x674f`, `GPUS=6,7`; the CRI
+  settings from `~/setup-env.sh` without the Intel MPI ones and without `UseKmdMigration=1` (hangs
+  shared-USM writes on GPUs 5-7).
+
+```bash
+cd ~/shmem-workspace
+CLEAN="env -i HOME=$HOME USER=$USER PATH=/usr/local/bin:/usr/bin:/bin"
+$CLEAN JOBS=64 bash build/build-mpich.sh --enable-ze-native=cri --enable-ze-revision-id=-1   # ~7 min
+$CLEAN ISHMEMY499_WORKAROUND=0 RUN_EXAMPLES=0 BUILD_UNIT_TESTS=ON JOBS=64 \
+    I_SHMEM_SRC=$PWD/repos/ishmem-mpich-fix I_SHMEM_BUILD=$PWD/build/ishmem-mpich-fix \
+    I_SHMEM_INSTALL=$PWD/install/ishmem-mpich-fix bash build/build-ishmem-mpich.sh \
+    -DENABLE_IBGDA=ON -DISHMEM_IBGDA_NIC_VENDOR=MLX5 -DISHMEM_HOST_LINK_TYPE=SHARED -DBUILD_PERF_TESTS=ON
+R=.claude/skills/mpich-test/run-cri.sh   # clean env itself; GPUs 6,7 / mlx5_6,7 / NUMA 1 by default
+I_SHMEM_SRC=$PWD/repos/ishmem-mpich-fix $R examples build/ishmem-mpich-fix examples
+$R unit  build/ishmem-mpich-fix unit           # 90 s per test
+$R perf  build/ishmem-mpich-fix perf -V -E 'fcollect_bw|ring_allgather'   # -V: keep the numbers
+ISHMRUN_GPUS=0,1 NUMA_NODE=0 FI_PROVIDER=shm $R unit-01-shm build/ishmem-mpich-fix unit
+```
+
+`ocloc` accepts `-device cri`, so yaksa builds native CRI kernels (`yaksa(seq(depth=2) ze(cri))`).
+
+Results (results and logs in `mpich-cri-results/`):
+- `main` @ `02356b5f` without the workaround: `runtime_mpi.cpp:12: fatal error: 'mpi.h' file not
+  found` (ISHMEMY-499). The branch builds without it: `-I<mpich>/include -DMPICH_SKIP_MPICXX`, both
+  `.pc` files `Requires: mpich`, no MPI warnings. Unlike anbmg (section 5), `find_file` gets MPICH's
+  `mpi.h`: in a clean env `CMAKE_PREFIX_PATH` has no Intel MPI.
+- Examples (GPUs 0,1 and 6,7; verbs and shm): 1-6 pass, `7_uid` "WORLD_SIZE environment variable
+  not set!" (launcher-free, section 4). `ISHMEM_DEBUG=1` shows the IBGDA DEVX RC QPs (GPU 0 <-> mlx5_0).
+- Unit suite (2 PEs, GPUs 0,1, IPC=0): **188/196** with both verbs and shm. Timeouts:
+  `alltoall-device` ("FAIL return value <garbage>" at every size), `collect-device`,
+  `collect-on_queue`, `exscan-device`, `fcollect-device`, `inscan-device` (`DEVICE_LOST`),
+  `team_node`, `team_shared`. Earlier Intel MPI runs on this node pass all 8, but none recorded
+  IPC=0, so it is not yet known whether MPICH or IPC=0 causes them.
+- Perf (`-L perf`, GPUs 6,7): 15/17. `fcollect_bw`: `DEVICE_LOST`, 900 s timeout (Intel MPI runs with
+  IPC=0 also fail it, after a few sizes). `ring_allgather_ibgda`: ctest passes `-m 512` < `-n 1024`
+  (fails the same way with Intel MPI). Put tests (ctest sizes, up to 512 B): `put_bw` 11.3-11.9 us,
+  344 MB/s; `put_nbi_bw` 2.8-3.1 us, 1341 MB/s; `put_nbi_bw_scaling(_qp)` 1.06/1.07 GB/s peak,
+  2.06/2.09 MOPS at 8 B; `put_nbi_multi_wg` (8 WG) 990 MB/s, data verified.
+- **The timeouts leave D-state processes** (`uverbs_dmabuf_fd_destroy_uobj`) that stay until a
+  reboot, on GPUs 0,1 and 6,7 alike. Run only the tests you need (`-R`/`-E`), check
+  `<label>/stuck.txt` after each run, and exclude the timed-out tests from reruns.
