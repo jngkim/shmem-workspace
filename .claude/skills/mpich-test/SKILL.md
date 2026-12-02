@@ -93,3 +93,58 @@ Known gaps with MPICH (not fixed in the workspace):
   adds Intel MPI's `-lmpi -lmpicxx -lmpifort` to an MPICH build. Elsewhere it fails.
 - The examples' `ldd` shows no MPI at all, so a mixed-up MPI only shows at run time:
   check `ISHMEM_MPI_LIB_NAME`.
+
+## 5. anbmg (BMG, Arc Pro B60): differences and results
+
+`env.sh` detects `anbmg*` hosts and switches to an anbmg branch (measured 2026-12-02 UTC,
+`fix/mpi-discovery-mpich` @ `7bbf97be`, MPICH `be5b93a132`, oneAPI 2026.2, PPA GPU runtime 26.27 /
+Level Zero loader 1.32):
+- **Toolchain:** oneAPI 2026.2's unified layout has no per-component `vars.sh`, so it loads the
+  anbmg-oneapi-2026.2 environment (oneAPI, PPA runtime, BMG settings incl.
+  `ISHMEM_ENABLE_DEVICE_ATOMICS=0`). It then removes `<oneapi>/include` from `CPATH`,
+  `C_INCLUDE_PATH` and `CPLUS_INCLUDE_PATH` (that directory holds Intel MPI's `mpi.h`, which would
+  hide ISHMEMY-499) and unsets `I_MPI_ROOT`.
+- **libfabric:** `LIBFABRIC_ROOT` is a libfabric-only prefix of symlinks into oneAPI 2026.2
+  (`install/libfabric-oneapi-2026.2`: `include/rdma`, `lib/libfabric.so*`). `--with-libfabric` on the
+  oneAPI root would put Intel MPI's headers on MPICH's include path.
+- **`FI_PROVIDER=verbs`** (as CI's `bmg-mpi`). By default MPICH picks `ucx`/`mlx`, and every example
+  aborts or segfaults in `libucs`.
+- **Level Zero loader link:** MPICH's MPL `dlopen("libze_loader.so")` (unversioned,
+  `gpu_mem_hook_init`) while `libmpi` links `libze_loader.so.1`. The PPA ships only `.so.1`, so the
+  dlopen loads the system loader as a second copy. Every MPI program (also a plain MPI hello)
+  then segfaults at exit in `loader::context_t::~context_t` → `dlclose`. `env.sh` puts an unversioned
+  `install/ze-loader-link/libze_loader.so` → PPA `libze_loader.so.1` on `LD_LIBRARY_PATH`. Seen on
+  both anbmg-c01 and anbmg-c02.
+- Defaults: `MPICH_BUILD=build/mpich-bmg`, `I_SHMEM_AOT_DEVICE_TYPES=xe2`, `GPUS=0,1`.
+
+Build MPICH with native BMG kernels. yaksa's SPIR-V path hard-codes `ocloc -device skl`
+(`src/backend/ze/pup/Makefile.mk`), which PPA `ocloc` 26.27 no longer supports. Also drop the PVC
+stepping:
+
+```bash
+JOBS=64 bash ~/shmem-workspace/build/build-mpich.sh --enable-ze-native=bmg --enable-ze-revision-id=-1 \
+    --with-ze-include=$(pkg-config --variable=includedir level-zero)
+ISHMEMY499_WORKAROUND=0 BUILD_UNIT_TESTS=ON JOBS=64 I_SHMEM_SRC=<worktree> \
+    bash ~/shmem-workspace/build/build-ishmem-mpich.sh
+```
+
+Results on anbmg-c01 (scripts: `build/mpich_bmg_eval.sh`, `build/mpich_bmg_run.sh`, `build/mpich_bmg_diag*.sh`):
+- `main` @ `02356b5f` without the workaround: `fatal error: 'mpi.h' file not found` (ISHMEMY-499
+  reproduced). The branch without the workaround builds, with `-I<mpich>/include` and
+  `-DMPICH_SKIP_MPICXX`, and no warnings from MPICH headers.
+- **Branch bug:** `ishmem.pc`/`ishmem-shared.pc` still say `Requires: impi`.
+  `find_file(_ISHMEM_MPI_H mpi.h HINTS ${MPI_CXX_INCLUDE_DIRS})` searches `CMAKE_PREFIX_PATH` (oneAPI
+  sets it to its root) before `HINTS`, so it finds Intel MPI's `mpi.h`. `PATHS ... NO_DEFAULT_PATH`
+  finds MPICH's (checked with `cmake -P`).
+- Examples: 1, 2, 4, 5 and 6 pass; `3_library_apis` times out (AMOs, see below); `7_uid` under `mpiexec`
+  prints "WORLD_SIZE environment variable not set!" (it is launcher-free, §4).
+- Unit suite (2 PEs, `ishmrun`, 90 s timeout): **124/185** (1 skipped, 60 failed; Intel MPI on BMG
+  gets 177/183). Every failure is in MPICH. BMG has no peer-to-peer atomics, so every device AMO,
+  signal and wait goes through the host proxy into MPICH's RMA atomics. That makes the PVC issues
+  far more common:
+  - `MPI_Fetch_and_op` segfault (from `host_proxy_thread`): `amo_*`, `int_amos*`, and the wait and
+    signal tests built on them (timeouts);
+  - `mpl_gpu_ze.c:707: close_handle: Assertion 'ret != -1'`: `signal_own_pe`,
+    `signal_wait_until_{device,host}`;
+  - `MPL_gpu_fast_memcpy failed` / `mmap failed`: `ibput-*`, `ibget-*`;
+  - `inscan`/`exscan` `device` and `on_queue`: timeouts.

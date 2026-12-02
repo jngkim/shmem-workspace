@@ -11,18 +11,66 @@
 _env_args=("$@")
 set --
 
-_oneapi=/opt/intel/oneapi
-for _c in umf tcm compiler dpl; do
-    # compiler/vars.sh always warns about UMF when sourced directly; UMF is sourced first
-    source "$_oneapi/$_c/latest/env/vars.sh" >/dev/null 2>&1
-done
-source "${LIBFABRIC_ENV:-$_oneapi/libfabric/latest/env/vars.sh}" >/dev/null
+if [[ $(hostname -s) == anbmg* ]]; then
+    # anbmg (BMG, Arc Pro B60): oneAPI 2026.2 has a unified layout (one bin/, lib/, include/ for
+    # every component, Intel MPI included), so there are no per-component vars.sh to source.
+    # Load the anbmg-oneapi-2026.2 environment (oneAPI 2026.2, the PPA Level Zero runtime, the BMG
+    # settings such as ISHMEM_ENABLE_DEVICE_ATOMICS=0), then take Intel MPI back out.
+    _ws=${WORKSPACE_ROOT:-$HOME/shmem-workspace}
+    source "$_ws/.claude/skills/anbmg-oneapi-2026.2/oneapi.sh"
+    source "$_ws/.claude/skills/anbmg-default/env.sh" >/dev/null 2>&1
+    _oneapi=${ONEAPI_ROOT_2026_2:-/home/sys_shmem/intel/oneapi/2026.2}
+    # <oneapi>/include holds Intel MPI's mpi.h. On CPATH it would hide ISHMEMY-499 (the bug only
+    # shows when mpi.h is not on the compiler's default path), so drop it from the include paths.
+    for _v in CPATH C_INCLUDE_PATH CPLUS_INCLUDE_PATH; do
+        _p=$(printf '%s' "${!_v:-}" | tr ':' '\n' | grep -vxF "$_oneapi/include" | paste -sd: -)
+        if [[ -n $_p ]]; then export "$_v=$_p"; else unset "$_v"; fi
+    done
+    # MPICH's --with-libfabric=<prefix> adds <prefix>/include, which for the oneAPI root would put
+    # Intel MPI's headers on MPICH's include path too. Use a libfabric-only prefix of symlinks into
+    # oneAPI 2026.2 (libfabric 2.6.13): include/rdma and lib/libfabric.so*. oneapi-vars.sh already
+    # exports LIBFABRIC_ROOT=<oneapi root>, so set it unconditionally (override: MPICH_LIBFABRIC_PREFIX).
+    export LIBFABRIC_ROOT=${MPICH_LIBFABRIC_PREFIX:-$_ws/install/libfabric-oneapi-2026.2}
+    if [[ ! -e $LIBFABRIC_ROOT/include/rdma/fabric.h ]]; then
+        mkdir -p "$LIBFABRIC_ROOT/include" "$LIBFABRIC_ROOT/lib"
+        ln -sfn "$_oneapi/include/rdma" "$LIBFABRIC_ROOT/include/rdma"
+        for _f in "$_oneapi"/lib/libfabric.so*; do ln -sfn "$_f" "$LIBFABRIC_ROOT/lib/"; done
+    fi
+    # libfabric provider for MPICH's ch4:ofi netmod. By default MPICH ranks ucx and mlx first on
+    # anbmg, and every example then aborts or segfaults inside libucs (2026-12-02, job 43697).
+    # verbs is what CI's bmg-mpi config uses.
+    export FI_PROVIDER=${FI_PROVIDER:-verbs}
+    # MPICH's MPL dlopen()s "libze_loader.so" (unversioned; gpu_mem_hook_init in mpl_gpu_ze.c)
+    # while libmpi links libze_loader.so.1. The PPA runtime ships only libze_loader.so.1, so the
+    # dlopen falls through to the system /lib/x86_64-linux-gnu/libze_loader.so: a second Level Zero
+    # loader in the process. Both tear down at exit and the process segfaults in
+    # loader::context_t::~context_t -> dlclose (every MPI program, with or without ishmem;
+    # MPIR_CVAR_ENABLE_GPU=0 avoids it). Put an unversioned link to the PPA loader first.
+    _ze=$(for _d in ${LD_LIBRARY_PATH//:/ }; do
+              [[ -e $_d/libze_loader.so.1 ]] && { echo "$_d/libze_loader.so.1"; break; }; done)
+    if [[ -n $_ze ]]; then
+        _zl=$_ws/install/ze-loader-link
+        mkdir -p "$_zl" && ln -sfn "$_ze" "$_zl/libze_loader.so"
+        export LD_LIBRARY_PATH="$_zl:$LD_LIBRARY_PATH"
+    fi
+    export MPICH_BUILD=${MPICH_BUILD:-$_ws/build/mpich-bmg}
+    export I_SHMEM_AOT_DEVICE_TYPES=${I_SHMEM_AOT_DEVICE_TYPES:-xe2}
+    export GPUS=${GPUS:-0,1}
+    unset _ws _v _p _f _ze _zl _d
+else
+    _oneapi=/opt/intel/oneapi
+    for _c in umf tcm compiler dpl; do
+        # compiler/vars.sh always warns about UMF when sourced directly; UMF is sourced first
+        source "$_oneapi/$_c/latest/env/vars.sh" >/dev/null 2>&1
+    done
+    source "${LIBFABRIC_ENV:-$_oneapi/libfabric/latest/env/vars.sh}" >/dev/null
 
-if [[ $(hostname -s) == tpi-dnp03 ]]; then
-    AGAMA_SETUP=${AGAMA_SETUP-/mnt/data0/nfs/pdx/home/jeongnim/share/agama-ppa/38308/setup-env.sh}
-fi
-if [[ -n ${AGAMA_SETUP:-} ]]; then
-    source "$AGAMA_SETUP" >/dev/null
+    if [[ $(hostname -s) == tpi-dnp03 ]]; then
+        AGAMA_SETUP=${AGAMA_SETUP-/mnt/data0/nfs/pdx/home/jeongnim/share/agama-ppa/38308/setup-env.sh}
+    fi
+    if [[ -n ${AGAMA_SETUP:-} ]]; then
+        source "$AGAMA_SETUP" >/dev/null
+    fi
 fi
 
 export MPICH_INSTALL=${MPICH_INSTALL:-$HOME/shmem-workspace/install/mpich}
