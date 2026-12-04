@@ -36,7 +36,13 @@ source ~/shmem-workspace/.claude/skills/mpich-test/env.sh
 JOBS=64 bash ~/shmem-workspace/build/build-mpich.sh [extra configure args]
 ```
 
-- Configure: `ch4:ofi`, `--with-ze`, `--enable-ze-native=pvc`, `CC=icx CXX=icpx FC=ifx`.
+- Configure: `ch4:ofi`, `--with-ze`, `--enable-ze-native=pvc`, `--disable-cxx`, `CC=icx CXX=icpx FC=ifx`.
+- **No C++ bindings (default since 2026-12-03):** `mpi.h` never includes `mpicxx.h` (not installed), so
+  neither ishmem nor applications need `MPICH_SKIP_MPICXX`. Measured: #921 with the define removed builds
+  with the same 4 (`sycl::plus`) warnings as with it, examples 1–6 pass; a C++ file including `mpi.h`
+  under `-Wall -Wextra -Wconversion -Wsign-conversion` gives 0 warnings vs 26 with the C++ bindings.
+  The `mpicxx` wrapper is still installed. `MPICH_ENABLE_CXX=1` builds the bindings; the previous
+  build with them is kept in `install/mpich-cxx` (its wrappers point at `install/mpich`).
 - libfabric is oneAPI's (`--with-libfabric=$LIBFABRIC_ROOT`, `/opt/intel/oneapi/libfabric/2.6`);
   `ldd $MPICH_INSTALL/lib/libmpi.so` shows it. The `--without-ofi --without-ucx` given to
   `autogen.sh` only skips preparing MPICH's bundled libfabric/UCX submodules. It does not

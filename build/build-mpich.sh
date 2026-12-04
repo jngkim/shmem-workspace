@@ -2,6 +2,8 @@
 # Build MPICH (ch4:ofi, Level Zero, PVC) for Intel SHMEM's MPI runtime (ISHMEMY-499).
 # Usage: build-mpich.sh [extra configure args...]
 # Env: MPICH_SRC, MPICH_BUILD, MPICH_INSTALL, JOBS; see .claude/skills/mpich-test/env.sh
+#      MPICH_ENABLE_CXX=1 builds the C++ bindings (default off: no mpicxx.h, so ishmem and
+#      applications need no MPICH_SKIP_MPICXX; the mpicxx wrapper is installed either way)
 set -o pipefail
 
 WORKSPACE_ROOT=${WORKSPACE_ROOT:-"$HOME/shmem-workspace"}
@@ -33,6 +35,9 @@ if [[ ! -x "$MPICH_SRC/configure" || $(cat "$MPICH_SRC/.autogen-head" 2>/dev/nul
     popd
 fi
 
+CXX_ARGS=(--disable-cxx)
+[[ ${MPICH_ENABLE_CXX:-0} != 0 ]] && CXX_ARGS=(--enable-cxx)
+
 cd "$MPICH_BUILD"
 "$MPICH_SRC/configure" \
     --prefix="$MPICH_INSTALL" \
@@ -45,6 +50,7 @@ cd "$MPICH_BUILD"
     --without-hip \
     --enable-ze-native=pvc \
     --enable-ze-revision-id=47 \
+    "${CXX_ARGS[@]}" \
     CC=icx CXX=icpx FC=ifx F77=ifx \
     "$@" 2>&1 | tee configure-output.log
 make -j "$JOBS" 2>&1 | tee build.log
