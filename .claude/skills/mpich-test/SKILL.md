@@ -36,7 +36,13 @@ source ~/shmem-workspace/.claude/skills/mpich-test/env.sh
 JOBS=64 bash ~/shmem-workspace/build/build-mpich.sh [extra configure args]
 ```
 
-- Configure: `ch4:ofi`, `--with-ze`, `--enable-ze-native=pvc`, `CC=icx CXX=icpx FC=ifx`.
+- Configure: `ch4:ofi`, `--with-ze`, `--enable-ze-native=pvc`, `--disable-cxx`, `CC=icx CXX=icpx FC=ifx`.
+- **No C++ bindings (default since 2026-12-03):** `mpi.h` never includes `mpicxx.h` (not installed), so
+  neither ishmem nor applications need `MPICH_SKIP_MPICXX`. Measured: #921 with the define removed builds
+  with the same 4 (`sycl::plus`) warnings as with it, examples 1–6 pass; a C++ file including `mpi.h`
+  under `-Wall -Wextra -Wconversion -Wsign-conversion` gives 0 warnings vs 26 with the C++ bindings.
+  The `mpicxx` wrapper is still installed. `MPICH_ENABLE_CXX=1` builds the bindings; the previous
+  build with them is kept in `install/mpich-cxx` (its wrappers point at `install/mpich`).
 - libfabric is oneAPI's (`--with-libfabric=$LIBFABRIC_ROOT`, `/opt/intel/oneapi/libfabric/2.6`);
   `ldd $MPICH_INSTALL/lib/libmpi.so` shows it. The `--without-ofi --without-ucx` given to
   `autogen.sh` only skips preparing MPICH's bundled libfabric/UCX submodules. It does not
@@ -132,10 +138,11 @@ Results on anbmg-c01 (scripts: `build/mpich_bmg_eval.sh`, `build/mpich_bmg_run.s
 - `main` @ `02356b5f` without the workaround: `fatal error: 'mpi.h' file not found` (ISHMEMY-499
   reproduced). The branch without the workaround builds, with `-I<mpich>/include` and
   `-DMPICH_SKIP_MPICXX`, and no warnings from MPICH headers.
-- **Branch bug:** `ishmem.pc`/`ishmem-shared.pc` still say `Requires: impi`.
-  `find_file(_ISHMEM_MPI_H mpi.h HINTS ${MPI_CXX_INCLUDE_DIRS})` searches `CMAKE_PREFIX_PATH` (oneAPI
-  sets it to its root) before `HINTS`, so it finds Intel MPI's `mpi.h`. `PATHS ... NO_DEFAULT_PATH`
-  finds MPICH's (checked with `cmake -P`).
+- **Branch bug (fixed in `d6b96635`, 2026-12-03):** at `7bbf97be`, `ishmem.pc`/`ishmem-shared.pc` said
+  `Requires: impi`. `find_file(_ISHMEM_MPI_H mpi.h HINTS ${MPI_CXX_INCLUDE_DIRS})` searches
+  `CMAKE_PREFIX_PATH` (oneAPI sets it to its root) before `HINTS`, so it found Intel MPI's `mpi.h`.
+  `d6b96635` uses `PATHS ... NO_DEFAULT_PATH` (and `unset()` first: `set(var "")` makes `find_file`
+  skip the search).
 - Examples: 1, 2, 4, 5 and 6 pass; `3_library_apis` times out (AMOs, see below); `7_uid` under `mpiexec`
   prints "WORLD_SIZE environment variable not set!" (it is launcher-free, §4).
 - Unit suite (2 PEs, `ishmrun`, 90 s timeout): **124/185** (1 skipped, 60 failed; Intel MPI on BMG
@@ -188,8 +195,8 @@ ISHMRUN_GPUS=0,1 NUMA_NODE=0 FI_PROVIDER=shm $R unit-01-shm build/ishmem-mpich-f
 Results (results and logs in `mpich-cri-results/`):
 - `main` @ `02356b5f` without the workaround: `runtime_mpi.cpp:12: fatal error: 'mpi.h' file not
   found` (ISHMEMY-499). The branch builds without it: `-I<mpich>/include -DMPICH_SKIP_MPICXX`, both
-  `.pc` files `Requires: mpich`, no MPI warnings. Unlike anbmg (section 5), `find_file` gets MPICH's
-  `mpi.h`: in a clean env `CMAKE_PREFIX_PATH` has no Intel MPI.
+  `.pc` files `Requires: mpich`, no MPI warnings. At `7bbf97be` this held only because a clean env has no
+  Intel MPI in `CMAKE_PREFIX_PATH` (section 5); `d6b96635` gets `mpich` with `setvars.sh` loaded too.
 - Examples (GPUs 0,1 and 6,7; verbs and shm): 1-6 pass, `7_uid` "WORLD_SIZE environment variable
   not set!" (launcher-free, section 4). `ISHMEM_DEBUG=1` shows the IBGDA DEVX RC QPs (GPU 0 <-> mlx5_0).
 - Unit suite (2 PEs, GPUs 0,1, IPC=0): **188/196** with both verbs and shm. Timeouts:
