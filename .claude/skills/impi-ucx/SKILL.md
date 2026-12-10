@@ -1,6 +1,6 @@
 ---
 name: impi-ucx
-description: Build UCX with Level Zero (intel-staging/ucx integ/ze-2026-11-25) and evaluate/debug Intel MPI 2021.19 + libfabric 2.6 (ucx or mlx provider) + UCX + Level Zero on CRI (hq-cri-d32-c), with Intel MPI doing CPU/GPU/NIC pinning. Covers build-ucx.sh (devel/release), env.sh (recipe + pinned launch()), IMB-MPI1-GPU PingPong on device buffers (imb-gpu.sh), byte-verified small pooled device buffers (pooled-check.sh), ishmem examples over this stack with ISHMEM_DEBUG/I_MPI_DEBUG (ishmem-smoke.sh), and the known CRI issues (pooled dmabuf registration, no eager for GPU memory, ze_copy staging cost). Use when asked to build UCX, run Intel MPI over UCX/libfabric with GPU buffers, debug UCX ze transports, or check a UCX fix. Task record: shmem.dev.records tasks/0018-impi-ucx-ze.
+description: Build UCX with Level Zero (intel-staging/ucx integ/ze-2026-11-25) and evaluate/debug Intel MPI 2021.19 + libfabric 2.6 (ucx or mlx provider) + UCX + Level Zero on CRI (hq-cri-d32-c), with Intel MPI doing CPU/GPU/NIC pinning. Covers build-ucx.sh (devel/release), env.sh (recipe + pinned launch()), IMB-MPI1-GPU PingPong on device buffers (imb-gpu.sh), byte-verified small pooled device buffers (pooled-check.sh), ishmem examples over this stack with ISHMEM_DEBUG/I_MPI_DEBUG (ishmem-smoke.sh), and the known CRI issues and their local UCX fixes (pooled dmabuf registration = silent corruption on stock, ze_copy staging on immediate command lists, eager threshold), UCX gtest and the Level Zero copy microbenchmark. Use when asked to build UCX, run Intel MPI over UCX/libfabric with GPU buffers, debug UCX ze transports, or check a UCX fix. Task record: shmem.dev.records tasks/0018-impi-ucx-ze.
 ---
 
 # Intel MPI + libfabric + UCX + Level Zero (CRI)
@@ -9,7 +9,7 @@ Task record: `shmem.dev.records/tasks/0018-impi-ucx-ze/` (findings, numbers, dec
 
 | What | Where |
 |---|---|
-| UCX source | `~/shmem-workspace/repos/ucx` = `github.com/intel-staging/ucx` `integ/ze-2026-11-25` @ `00c9db30b` (UCX 1.24.0); fix branch `fix/ze-copy-pooled-dmabuf` (§5) |
+| UCX source | `~/shmem-workspace/repos/ucx` = `github.com/intel-staging/ucx` `integ/ze-2026-11-25` @ `00c9db30b` (UCX 1.24.0); fix branch `fix/ze-copy-pooled-dmabuf` with both fixes, uncommitted (§5, §6); stock baseline worktree `repos/ucx-base` (§7) |
 | UCX build / install | `build/ucx-{devel,release}` / `install/ucx-{devel,release}` |
 | ishmem build | `build/ishmem-ucx` (main, IBGDA on, `ibgda-test/build.sh` with `I_SHMEM_BUILD`/`I_SHMEM_INSTALL`) |
 | Results | `~/shmem-workspace/ucx-results/` |
@@ -62,21 +62,47 @@ OUT=$PWD/ucx-results/ish bash $S/ishmem-smoke.sh              # ishmem examples 
 - Useful debug: `UCX_PROTO_INFO=y` (protocol table per memory type), `UCX_LOG_LEVEL=trace` on the devel build (`uct_md_mem_query(dmabuf ...) returned fd .. offset ..`, `ibv_reg_dmabuf_mr(... offset=...)`). Release build has logging compiled out.
 - grep for `failed to register` (not `ERROR`: the env dump contains `UCX_HANDLE_ERRORS`).
 
-## 4. Known CRI results (fixed UCX, recipe, GPUs 0,2)
+## 4. Known CRI results (both UCX fixes, recipe, GPUs 0,2)
 
-| bytes | latency | note |
-|---|---|---|
-| 1 B - 2 KB | 6.2 us | rendezvous only: no eager for ze-device (0 B eager short, 1..129 rndv write, 130+ rndv read) |
-| 2 MB / 4 MB | 41.7 / 45.0 GB/s | |
-| mlx provider (Intel MPI GPU path) | 1.9 us at 1 B, 13.6 GB/s at 2 MB | |
+| bytes | default | `UCX_RNDV_THRESH=4k` | mlx provider (Intel MPI GPU path) |
+|---|---|---|---|
+| 1 B - 256 B | 6.2 us | 3.4 us | 1.9 - 2.8 us |
+| 1 KB / 2 KB | 6.4 us | 4.3 / 5.4 us | 2.9 / 4.7 us |
+| 4 KB | 6.6 us | 6.6 us | 7.6 us |
+| 2 MB / 4 MB | 41.7 / 45.0 GB/s | same | 13.6 / 9.0 GB/s |
 
-- `UCX_RNDV_THRESH=16k` (force eager) = ~185 us: each `ze_copy` staging copy builds/closes/executes/syncs/resets a regular command list (`ze_copy_ep.c` `uct_ze_copy_ep_zcopy`), ~110 us on CRI.
+- Default: no eager for ze-device (0 B eager short, 1..129 rndv write, 130+ rndv read) -> 6.2 us floor.
+- `UCX_RNDV_THRESH=4k` is best for GPU buffers (eager <= 2 KB). It is global: effect on host buffers (eager to ~8 KB by default) not measured.
+- Stock `ze_copy` staging on a regular command list: ~110 us per copy, so forced eager was ~185 us (section 6).
 - Adding `ze_ipc` to `UCX_TLS`: no small-message gain.
 
-## 5. Pooled dmabuf registration bug and fix
+## 5. Pooled dmabuf registration bug (B1) and fix
 
-- Symptom (stock branch): 16 B - 2 KB device messages ~2.3 ms, every send logs `ibv_reg_dmabuf_mr ... Invalid argument` / `failed to register ... (ze-device)`.
-- Cause: the driver pools small device allocations (2 MB objects); `zeMemGetAddressRange` gives the sub-allocation base, so `ze_copy` reports `dmabuf_offset = 0` against a dmabuf of the whole pool object.
+- Stock branch **corrupts data silently**: `pooled-check.sh` on stock `00c9db30b` with the driver pool on = 13,508,370 of 14,040,000 bytes wrong, 0 registration errors (page-aligned sub-allocations register at the wrong offset; the NIC writes other memory).
+- Misaligned sub-allocations fail instead: 16 B - 2 KB device messages ~2.3 ms, every send logs `ibv_reg_dmabuf_mr ... Invalid argument` / `failed to register ... (ze-device)`.
+- Cause: the driver pools small device allocations (2 MB objects); `zeMemGetAddressRange` gives the sub-allocation base, so `ze_copy` reports `dmabuf_offset = addr - base` against a dmabuf of the whole pool object.
 - Workaround: `NEOReadDebugKeys=1 EnableDeviceUsmAllocationPool=0`.
-- Fix (local, uncommitted, branch `fix/ze-copy-pooled-dmabuf`, `src/uct/ze/copy/ze_copy_md.{c,h}`): for ZE_DEVICE memory, `mem_query` uses the driver extension `zeIntelMemGetHandleForAddressRange` (`level_zero/driver_experimental/zex_memory.h`, C++-only header, ABI mirrored; stypes `0x00030039`/`0x0003003A`; context translated with `zelLoaderTranslateHandle` type 2) to get the backing object's dmabuf and the offset; no dmabuf if the export fails. Driver 26.48.41571 supports it. Patch copy: task 0018 `assets/`.
-- Checks after a UCX change: `pooled-check.sh` PASS, `imb-gpu.sh` 0 `failed to register`, trace shows non-page-aligned `offset=` in `ibv_reg_dmabuf_mr`.
+- Fix (local, uncommitted, branch `fix/ze-copy-pooled-dmabuf`, `src/uct/ze/copy/ze_copy_md.{c,h}`): for ZE_DEVICE memory, `mem_query` uses the driver extension `zeIntelMemGetHandleForAddressRange` (`level_zero/driver_experimental/zex_memory.h`, C++-only header, ABI mirrored; stypes `0x00030039`/`0x0003003A`; context translated with `zelLoaderTranslateHandle` type 2) to get the backing object's dmabuf and the offset; no dmabuf if the export fails. Driver 26.48.41571 supports it.
+- gtest fix in the same patch: `test/gtest/uct/test_md.cc` `mem_query_dmabuf` compares offsets relative to the buffer's own dmabuf offset (`uct.h` defines `dmabuf_offset` relative to the region named by the fd).
+- Patch: task 0018 `assets/ucx-ze-copy-pooled-dmabuf.patch`.
+
+## 6. ze_copy on immediate command lists
+
+- `zecopy_bench.cpp` (Level Zero only): 64 B copy, `malloc` host memory: regular list 112 us, synchronous immediate list 1.16 us; host memory type matters only for regular lists.
+  ```bash
+  icpx -O2 $S/zecopy_bench.cpp -lze_loader -o build/zecopy_bench
+  ZE_AFFINITY_MASK=0 numactl -N 0 -m 0 build/zecopy_bench 64 2000
+  ```
+- Fix (local, uncommitted, same branch, `ze_copy_iface.{c,h}`, `ze_copy_ep.c`, gtest `test/gtest/uct/ze/test_ze.cc`): one `zeCommandListCreateImmediate(..., ZE_COMMAND_QUEUE_MODE_SYNCHRONOUS)` list per engine; a copy is one append. Patch: task 0018 `assets/ucx-ze-copy-immediate-cmdlist.patch`. Independent of the B1 patch.
+
+## 7. Checks after a UCX change
+
+- `pooled-check.sh` PASS for the default and `UCX_RNDV_THRESH=4k` / `16k` (the latter two exercise `ze_copy` staging), release and devel.
+- `imb-gpu.sh`: 0 `failed to register`; devel trace shows non-page-aligned `offset=` in `ibv_reg_dmabuf_mr`.
+- UCX gtest, devel build:
+  ```bash
+  cd build/ucx-devel/test/gtest
+  ZE_AFFINITY_MASK=0,1,2,3 numactl -N 0 -m 0 ./gtest --gtest_filter='ze_hooks.*:test_ze_*:ze_cpy/*:ze_copy/*:ze_ipc/*'
+  ```
+  Expected (2026-12-10): 85 pass, 3 fail on the fd-leak counter only (`test_md_dmabuf.mem_query_dmabuf`, `test_ze_ipc_rma_xproc.put_get`, `...put_get_importer_fd_equals_export_fd`), same as stock.
+- Stock baseline for comparisons: worktree `repos/ucx-base` @ `00c9db30b`, built in `build/ucx-devel-base` (installed in its `install/`); prepend `build/ucx-devel-base/install/lib` to `LD_LIBRARY_PATH` after sourcing `env.sh`.
