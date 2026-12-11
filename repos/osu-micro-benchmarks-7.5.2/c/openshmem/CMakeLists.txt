@@ -70,6 +70,8 @@ set(OSU_OPENSHMEM_BENCHMARKS
     osu_oshm_atomics2
     fadd_put_single
     fadd_put_bucket
+    bcast_team_world_2pe
+    bcast
 )
 
 foreach(benchmark ${OSU_OPENSHMEM_BENCHMARKS})
