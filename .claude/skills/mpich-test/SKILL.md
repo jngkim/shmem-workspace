@@ -212,3 +212,22 @@ Results (results and logs in `mpich-cri-results/`):
 - **The timeouts leave D-state processes** (`uverbs_dmabuf_fd_destroy_uobj`) that stay until a
   reboot, on GPUs 0,1 and 6,7 alike. Run only the tests you need (`-R`/`-E`), check
   `<label>/stuck.txt` after each run, and exclude the timed-out tests from reruns.
+
+### Socket binding on CRI (`socket.sh`, 2026-12-11)
+
+`SOCKET=0|1 run-cri.sh ...` (or `socket.sh <0|1> <cmd>`) keeps every PE on one socket: GPUs 0,2 / mlx5_0,2
+(socket 0) or 4,6 / mlx5_4,6 (socket 1), `numactl -N s -m s`, `ishmrun -c` (plain `ishmrun` CPU binding puts
+rank 1 on the other socket). `CRI_DEVS`/`CRI_NICS` override; it rejects GPUs/NICs of the other socket. With
+`FI_PROVIDER=verbs` it sets `FI_VERBS_DEVICE_NAME` per rank. Same shim design as sunspot-default `socket.sh`.
+
+### shm + GPU IPC, IBGDA off (2026-12-11)
+
+CRI has no device atomics, so device AMOs go through the host proxy into MPI RMA on the GPU heap, where
+MPI's GPU copy deadlocks against the spinning ishmem kernel (Intel MPI too). MPICH also segfaults on host
+AMOs (`MPIR_SUM`) and asserts in `close_handle` with the default `drmfd` handles. Run with
+`ISHMEM_ENABLE_ACCESSIBLE_HOST_HEAP=1` (**ishmem then disables IPC**, so this is really shm with IPC off; the IPC-on
+case still deadlocks, also with Intel MPI) (`MPIR_CVAR_CH4_IPC_ZE_SHAREABLE_HANDLE=pidfd` fixes the assertion without it,
+but is not needed with it): examples 1-6 and a 13-test unit subset pass (full suite: v5.0.2 208/210, `aurora_test` 209/210, `shm-ipc-full/SUMMARY.md`), with `aurora_test` `be5b93a132` and with
+v5.0.2 (`2597fa69b7`, `install/mpich-5.0.2`; no `close_handle` assertion, base subset 9/13 vs 8/13). Details:
+`mpich-cri-results/runs/shm-ipc/SUMMARY.md`, `shm-ipc-5.0.2/SUMMARY.md`. Building another MPICH under `env -i` loses the
+proxy: init its submodules first with `git submodule update --init --reference ../mpich/modules/<m> modules/<m>`.

@@ -4,10 +4,12 @@
 # Intel MPI). Results go to $RESULTS/<label> (default ~/shmem-workspace/mpich-cri-results/runs).
 # Env: ISHMRUN_GPUS (default 6,7), ISHMRUN_NICS (default mlx5_<gpu>), NUMA_NODE (default 1),
 #      FI_PROVIDER (default verbs, from env.sh), TIMEOUT (per example / per test),
-#      I_SHMEM_SRC (for scripts/ishmrun), KMD_MIG=1 to set UseKmdMigration=1, EXTRA="VAR=val ..."
+#      MPICH_INSTALL (default install/mpich), I_SHMEM_SRC (for scripts/ishmrun), KMD_MIG=1 to set UseKmdMigration=1, EXTRA="VAR=val ..."
+#      SOCKET=0|1: run through socket.sh (all PEs on that socket's CPUs/memory/GPUs/NICs; CRI_DEVS,
+#      CRI_NICS override; ISHMRUN_GPUS/NICS/NUMA_NODE are then ignored)
 # After the run, new D-state processes (uverbs_dmabuf_fd_destroy_uobj) go to <label>/stuck.txt.
 [ -z "$CLEAN_ENV" ] && exec env -i HOME=$HOME USER=$USER PATH=/usr/local/bin:/usr/bin:/bin TERM=dumb \
-    CLEAN_ENV=1 FI_PROVIDER="$FI_PROVIDER" ISHMRUN_GPUS="$ISHMRUN_GPUS" ISHMRUN_NICS="$ISHMRUN_NICS" \
+    CLEAN_ENV=1 MPICH_INSTALL="$MPICH_INSTALL" SOCKET="$SOCKET" CRI_DEVS="$CRI_DEVS" CRI_NICS="$CRI_NICS" CRI_BIND_VERBOSE="$CRI_BIND_VERBOSE" FI_PROVIDER="$FI_PROVIDER" ISHMRUN_GPUS="$ISHMRUN_GPUS" ISHMRUN_NICS="$ISHMRUN_NICS" \
     NUMA_NODE="$NUMA_NODE" KMD_MIG="$KMD_MIG" EXTRA="$EXTRA" TIMEOUT="$TIMEOUT" \
     I_SHMEM_SRC="$I_SHMEM_SRC" RESULTS="$RESULTS" bash "$0" "$@"
 [ $# -ge 3 ] || { sed -n 2,8p "$0"; exit 2; }
@@ -20,6 +22,10 @@ export ISHMEM_IB_ENABLE_IBGDA=1 ISHMEM_ENABLE_GPU_IPC=0
 export ISHMRUN_GPUS=${ISHMRUN_GPUS:-6,7}
 export ISHMRUN_NICS=${ISHMRUN_NICS:-$(echo "$ISHMRUN_GPUS" | sed -E 's/([0-9]+)/mlx5_\1/g')}
 [ -n "$EXTRA" ] && export $EXTRA
+if [ -n "$SOCKET" ] && [ -z "$CRI_SOCKET" ]; then
+    unset ISHMRUN_GPUS ISHMRUN_NICS
+    exec "$WS/.claude/skills/mpich-test/socket.sh" "$SOCKET" bash "$0" "$L" "$B" "$MODE" "$@"
+fi
 ISHMRUN=${I_SHMEM_SRC:-$WS/repos/ishmem}/scripts/ishmrun
 env | sort > "$OUT/env.txt"
 stuck() { ps -eLo user,pid,stat | awk -v u="$USER" '$1==u && $3 ~ /D/ {print $2}' | sort -u; }
@@ -31,7 +37,9 @@ examples)
     for ex in 1_helloworld 2_get 3_library_apis 4_pi 5_pi_reduce 6_team_split_strided 7_uid; do
         [ -x "$B/examples/$ex" ] || continue
         rc=0
-        timeout -k 10 ${TIMEOUT:-120} mpiexec -n 2 $NUMA "$ISHMRUN" -c "$B/examples/$ex" \
+        if [ -n "$CRI_SOCKET" ]; then launch=(mpiexec -n 2 "$ISHMRUN" "$B/examples/$ex")   # socket shim
+        else launch=(mpiexec -n 2 $NUMA "$ISHMRUN" -c "$B/examples/$ex"); fi
+        timeout -k 10 ${TIMEOUT:-120} "${launch[@]}" \
             > "$OUT/$ex.log" 2>&1 || rc=$?
         printf '%-24s rc=%s\n' "$ex" "$rc" | tee -a "$OUT/summary"
     done ;;
