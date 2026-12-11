@@ -19,7 +19,7 @@ NAME=$1
 shift
 
 WORKSPACE_ROOT=${WORKSPACE_ROOT:-"$HOME/shmem-workspace"}
-SRC_REPO=${SRC_REPO:-"$WORKSPACE_ROOT/repos/ishmem-mpich"}
+SRC_REPO=${SRC_REPO:-"$WORKSPACE_ROOT/repos/ishmem"}
 UPSTREAM_REMOTE=${UPSTREAM_REMOTE:-upstream}
 SLUG=${NAME//\//-}
 CLONE_DIR=${CLONE_DIR:-"$WORKSPACE_ROOT/repos/$SLUG"}

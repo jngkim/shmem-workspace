@@ -1,0 +1,29 @@
+# Per-config expected-failure list for cri-openshmem-gda (CRI, OPENSHMEM runtime, IBGDA on).
+# Started 2026-12-10 (UTC) as a copy of bmg-openshmem.tests (ishmem main 478d9afd).
+# Format: one entry per line, "<s|s2|s3|x> <exact-test-name>"
+#   s   = skip  (test is not run; excluded via ctest -E)
+#   s2  = skip, high priority (test not run; flag for developers to fix soon)
+#   s3  = skip, low priority (test not run; flag for developers as backlog)
+#   x   = xfail (test is run but expected to fail; failure is tolerated,
+#              and the job fails if the test unexpectedly passes)
+# Test names are matched exactly. Blank lines and '#' comments are ignored.
+
+s3 amo_nbi_device_fetch-2
+s3 exscan-device-2
+s3 exscan-host_device_device-2
+s3 exscan-on_queue-2
+s2 ibget-device-2
+s3 ibget-host_device_device-2
+s3 ibget-on_queue-2
+s2 ibput-device-2
+s3 ibput-host_device_device-2
+s3 ibput-on_queue-2
+s3 inscan-device-2
+s3 inscan-host_device_device-2
+s3 inscan-on_queue-2
+s3 int_amos_host-2
+s3 int_amos_host_compare_swap-2
+s3 int_put_signal-2
+s3 int_put_signal_on_queue-2
+s2 int_wait_until_all_device-2
+s2 signal_wait_until_device-2
