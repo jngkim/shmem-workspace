@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+# mpirun shim used by socket.sh: `mpirun -n N [ishmrun [opts]] exe args` ->
+# real mpirun --cpu-bind none -n N socket/bind.sh exe args. Other forms pass through unchanged.
+DIR=$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")
+: "${SUNSPOT_REAL_MPIRUN:?socket/mpirun must be run through socket.sh}"
+if [[ $1 == -n || $1 == -np ]]; then
+    n=$2; shift 2
+    if [[ $(basename "${1:-}") == ishmrun ]]; then
+        # keep the caller's ishmrun (ctest passes the one from its own source tree)
+        # SUNSPOT_ISHMRUN_OVERRIDE=<path> forces a different ishmrun (e.g. to cross-test script versions)
+        export SUNSPOT_ISHMRUN=${SUNSPOT_ISHMRUN_OVERRIDE:-$(readlink -f "$1")}
+        shift
+        while [[ ${1:-} == -* ]]; do shift; done   # drop ishmrun's own binding options
+    fi
+    ndev=$(tr ',' '\n' <<< "$SUNSPOT_DEVS" | wc -l)
+    if (( n > ndev )); then
+        echo "socket/mpirun: $n PEs but only $ndev devices in SUNSPOT_DEVS=$SUNSPOT_DEVS" >&2
+        exit 1
+    fi
+    if [[ $SUNSPOT_LAUNCHER == hydra ]]; then
+        exec "$SUNSPOT_REAL_MPIRUN" -bootstrap fork -n "$n" "$DIR/bind.sh" "$@"
+    fi
+    exec "$SUNSPOT_REAL_MPIRUN" --cpu-bind none -n "$n" "$DIR/bind.sh" "$@"
+fi
+[[ $SUNSPOT_LAUNCHER == hydra ]] && exec "$SUNSPOT_REAL_MPIRUN" -bootstrap fork "$@"
+exec "$SUNSPOT_REAL_MPIRUN" "$@"
